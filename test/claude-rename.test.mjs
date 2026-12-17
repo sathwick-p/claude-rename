@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, unlinkSync } from "fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, unlinkSync, symlinkSync, readdirSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { fileURLToPath } from "url";
@@ -338,4 +338,71 @@ test("backfill accepts full claude model IDs", () => {
   });
 
   assert.equal(result.status, 0);
+});
+
+// ─── Worker sessions ─────────────────────────────────────────────────────────
+
+// A stand-in for `claude -p`: saves a transcript where Claude Code would, records
+// the env var our hook checks, and prints a title.
+const fakeBinDir = join(homeDir, "fake-bin");
+const fakeClaudeLog = join(homeDir, "fake-claude.log");
+mkdirSync(fakeBinDir);
+writeFileSync(
+  join(fakeBinDir, "claude"),
+  `#!${process.execPath}
+const fs = require("fs");
+const project = fs.realpathSync(process.cwd()).replace(/[^a-zA-Z0-9]/g, "-");
+const dir = process.env.HOME + "/.claude/projects/" + project;
+fs.mkdirSync(dir, { recursive: true });
+fs.writeFileSync(dir + "/worker.jsonl", "{}\\n");
+fs.writeFileSync(${JSON.stringify(fakeClaudeLog)}, String(process.env.CLAUDE_RENAME_WORKER));
+process.stdin.resume().on("end", () => console.log("fix-the-widget"));
+`,
+  { mode: 0o755 },
+);
+const fakeClaudeEnv = { ...process.env, PATH: `${fakeBinDir}:${process.env.PATH}` };
+
+function hookStartsNaming(sessionId, cwd, env = {}) {
+  const transcript = join(homeDir, `${sessionId}.jsonl`);
+  writeJsonl(transcript, [
+    { type: "user", message: { content: "fix the widget" } },
+    { type: "assistant", message: { content: [{ type: "text", text: "done" }] } },
+  ]);
+  const result = spawnSync(process.execPath, [hookPath], {
+    input: JSON.stringify({ session_id: sessionId, cwd, transcript_path: transcript }),
+    env: { ...fakeClaudeEnv, ...env },
+    encoding: "utf-8",
+  });
+  assert.deepEqual(JSON.parse(result.stdout), { continue: true, suppressOutput: true });
+  return existsSync(join(homeDir, ".claude", ".session-namer-named", sessionId));
+}
+
+test("hook names normal sessions but not its own worker sessions", () => {
+  assert.equal(hookStartsNaming("normal", "/some/project"), true);
+  assert.equal(hookStartsNaming("worker-cwd", "/tmp/claude-rename-worker"), false);
+  assert.equal(hookStartsNaming("worker-env", "/some/project", { CLAUDE_RENAME_WORKER: "1" }), false);
+});
+
+test("generateTitleViaCLI marks the worker and removes its transcript when tmpdir is a symlink", () => {
+  const realTmp = join(homeDir, "real_tmp");
+  const linkTmp = join(homeDir, "link_tmp");
+  mkdirSync(realTmp);
+  symlinkSync(realTmp, linkTmp);
+
+  const moduleUrl = new URL("../src/title-prompt.mjs", import.meta.url).href;
+  const script = `
+    const { generateTitleViaCLI } = await import(${JSON.stringify(moduleUrl)});
+    console.log(await generateTitleViaCLI("prompt", "haiku"));
+  `;
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    env: { ...fakeClaudeEnv, TMPDIR: linkTmp },
+    encoding: "utf-8",
+  });
+
+  assert.equal(result.stdout.trim(), "fix-the-widget");
+  assert.equal(readFileSync(fakeClaudeLog, "utf-8"), "1");
+  const leftovers = readdirSync(join(homeDir, ".claude", "projects")).filter((name) =>
+    name.endsWith("real-tmp-claude-rename-worker"),
+  );
+  assert.deepEqual(leftovers, []);
 });

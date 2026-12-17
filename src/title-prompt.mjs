@@ -4,7 +4,7 @@
  */
 
 import { spawn } from "child_process";
-import { existsSync, mkdirSync, rmSync } from "fs";
+import { existsSync, mkdirSync, realpathSync, rmSync } from "fs";
 import { join } from "path";
 import { homedir, tmpdir } from "os";
 
@@ -93,6 +93,8 @@ export function generateTitleViaCLI(prompt, model) {
     const child = spawn("claude", ["-p", "--model", model], {
       cwd: WORKER_CWD,
       stdio: ["pipe", "pipe", "pipe"],
+      // Tells our own Stop hook to ignore this session.
+      env: { ...process.env, CLAUDE_RENAME_WORKER: "1" },
     });
 
     const timer = setTimeout(() => {
@@ -134,11 +136,12 @@ export function generateTitleViaCLI(prompt, model) {
 /**
  * Remove session files created by `claude -p` in the worker directory.
  * The project directory is derived from WORKER_CWD the same way Claude Code
- * encodes cwd paths: replace / with -.
+ * encodes cwd paths: resolve symlinks (macOS's tmpdir() is under /var, a
+ * symlink to /private/var), then replace non-alphanumerics with -.
  */
 function cleanupWorkerSessions() {
   try {
-    const encoded = WORKER_CWD.replace(/\//g, "-");
+    const encoded = realpathSync(WORKER_CWD).replace(/[^a-zA-Z0-9]/g, "-");
     const projectDir = join(homedir(), ".claude", "projects", encoded);
     if (existsSync(projectDir)) {
       rmSync(projectDir, { recursive: true, force: true });
