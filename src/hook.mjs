@@ -29,7 +29,7 @@ import {
   readSync,
   closeSync,
 } from "fs";
-import { join } from "path";
+import { basename, join } from "path";
 import { homedir } from "os";
 import { fileURLToPath } from "url";
 import { spawn } from "child_process";
@@ -93,6 +93,12 @@ async function main() {
     }
 
     if (!sessionId || !cwd) {
+      output();
+      return;
+    }
+
+    // Never name our own `claude -p` worker sessions: each one would spawn another.
+    if (process.env.CLAUDE_RENAME_WORKER || basename(cwd) === "claude-rename-worker") {
       output();
       return;
     }
